@@ -41,6 +41,8 @@ from tts_inference.contracts import ModelID
 from tts_inference.runtime_locks import (
     AUDITED_PYTHON_VERSION,
     AUDITED_UV_VERSION,
+    GATEWAY_LOCK,
+    GATEWAY_SHA256,
     MOSS_LOCK,
     MOSS_SHA256,
     VOXCPM2_LOCK,
@@ -149,6 +151,7 @@ if higgs_runtime_selected:
 sglang_omni_worker_base_image = sglang_base_image.env({
     **deployment_graph_environment,
     **higgs_startup_environment,
+    "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
     "TEXT_TO_SPEECH_MOSS_TTS_REVISION_SHA": os.getenv(
         "TEXT_TO_SPEECH_MOSS_TTS_REVISION_SHA", ""
     ),
@@ -158,16 +161,18 @@ sglang_omni_worker_base_image = sglang_base_image.env({
 })
 
 # Validate the committed lockfiles before any Modal image is constructed.
+gateway_requirements = verified_lockfile(GATEWAY_LOCK, GATEWAY_SHA256)
 moss_requirements = verified_lockfile(MOSS_LOCK, MOSS_SHA256)
 voxcpm_requirements = verified_lockfile(VOXCPM2_LOCK, VOXCPM2_SHA256)
 
 
-# The module is imported once more inside each Modal container. Include both
+# The module is imported once more inside each Modal container. Include all
 # audited manifests at their expected absolute paths before attaching source
 # mounts, so import-time SHA-256 verification also works in remote containers.
 def attach_audited_runtime_lockfiles(image: modal.Image) -> modal.Image:
     return (
-        image.add_local_file(MOSS_LOCK, "/root/" + MOSS_LOCK, copy=True)
+        image.add_local_file(GATEWAY_LOCK, "/root/" + GATEWAY_LOCK, copy=True)
+        .add_local_file(MOSS_LOCK, "/root/" + MOSS_LOCK, copy=True)
         .add_local_file(VOXCPM2_LOCK, "/root/" + VOXCPM2_LOCK, copy=True)
     )
 
@@ -194,10 +199,9 @@ voxcpm2_worker_image = voxcpm_base_image.env({
 })
 gateway_and_dispatcher_image = (
     modal.Image.debian_slim(python_version="3.12")
-    .pip_install(
-        "fastapi>=0.115,<1", "pydantic>=2.10,<3", "httpx>=0.27,<1",
-        "sqlalchemy>=2.0,<3", "psycopg[binary]>=3.2,<4", "redis>=5,<8",
-        "cryptography>=43,<47",
+    .uv_pip_install(
+        requirements=[gateway_requirements], uv_version=AUDITED_UV_VERSION,
+        extra_options="--require-hashes --only-binary :all:",
     )
 )
 # CPU admission is deployment intent; worker setup verifies actual checkpoints.
@@ -378,7 +382,12 @@ class _SGLangSpeechServer:
             payload["model"] = self.served_model_id
             with httpx.Client(timeout=600) as client:
                 response = client.post("http://127.0.0.1:8000/v1/audio/speech", json=payload)
-                response.raise_for_status()
+                if model_adapter is moss_tts_payload:
+                    from tts_inference.moss_runtime_diagnostics import raise_for_moss_speech_status
+
+                    raise_for_moss_speech_status(response, logger)
+                else:
+                    response.raise_for_status()
                 wav = response.content
         if not wav or len(wav) > 32_000_000:
             raise ValueError("Empty or oversized generated WAV (maximum 32 MB)")
