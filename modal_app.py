@@ -41,6 +41,8 @@ from tts_inference.contracts import ModelID
 from tts_inference.runtime_locks import (
     AUDITED_PYTHON_VERSION,
     AUDITED_UV_VERSION,
+    GATEWAY_LOCK,
+    GATEWAY_SHA256,
     MOSS_LOCK,
     MOSS_SHA256,
     VOXCPM2_LOCK,
@@ -69,6 +71,11 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 MODAL_APPLICATION_NAME = "text-to-speech-ai-inference"
+SGLANG_LOOPBACK_URL = "http://127.0.0.1:8000"
+GPU_IDLE_SECONDS = 180
+GPU_TIMEOUT_SECONDS = 900
+TTS_RUNTIME_ROOT = "/opt/text-to-speech"
+MOSS_CONFIGURATION_PATH = f"{TTS_RUNTIME_ROOT}/configs/moss_tts.yaml"
 app = modal.App(MODAL_APPLICATION_NAME)
 
 SUPPORTED_DEPLOYMENT_MODELS = frozenset(model.value for model in ModelID)
@@ -89,9 +96,15 @@ def parse_enabled_models(raw: str | None) -> frozenset[str]:
     return frozenset(names)
 
 
-operator_enabled_models = parse_enabled_models(os.getenv("TEXT_TO_SPEECH_ENABLED_MODELS"))
+# The image pins the deployment graph independently of the runtime Secret.
+# Operators configure only TEXT_TO_SPEECH_ENABLED_MODELS.
+operator_enabled_models = parse_enabled_models(
+    os.getenv("_TTS_DEPLOYED_MODELS", os.getenv("TEXT_TO_SPEECH_ENABLED_MODELS"))
+)
+deployed_model_ids = ",".join(sorted(operator_enabled_models))
 model_selection_environment = {
-    "TEXT_TO_SPEECH_ENABLED_MODELS": ",".join(sorted(operator_enabled_models))
+    "_TTS_DEPLOYED_MODELS": deployed_model_ids,
+    "TEXT_TO_SPEECH_ENABLED_MODELS": deployed_model_ids,
 }
 
 # The externally pinned SGLang image remains limited to the separately
@@ -121,6 +134,10 @@ if higgs_runtime_selected and not sglang_container_reference:
     raise ValueError("Selected Higgs TTS 3 requires an audited immutable SGLang image digest")
 # Each deployment image re-imports this module to reconstruct the app graph.
 deployment_graph_environment = dict(model_selection_environment)
+queue_recovery_schedule_mode = os.getenv("TEXT_TO_SPEECH_QUEUE_RECOVERY_SCHEDULE", "off")
+if queue_recovery_schedule_mode not in {"off", "minute"}:
+    raise ValueError("Queue recovery schedule must be 'off' or 'minute'")
+deployment_graph_environment["TEXT_TO_SPEECH_QUEUE_RECOVERY_SCHEDULE"] = queue_recovery_schedule_mode
 if higgs_runtime_selected:
     deployment_graph_environment["TEXT_TO_SPEECH_SGLANG_OMNI_IMAGE_REF"] = sglang_container_reference
 # Optional operator-supplied upstream CLI flags for the Higgs worker only.
@@ -149,6 +166,7 @@ if higgs_runtime_selected:
 sglang_omni_worker_base_image = sglang_base_image.env({
     **deployment_graph_environment,
     **higgs_startup_environment,
+    "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
     "TEXT_TO_SPEECH_MOSS_TTS_REVISION_SHA": os.getenv(
         "TEXT_TO_SPEECH_MOSS_TTS_REVISION_SHA", ""
     ),
@@ -158,16 +176,18 @@ sglang_omni_worker_base_image = sglang_base_image.env({
 })
 
 # Validate the committed lockfiles before any Modal image is constructed.
+gateway_requirements = verified_lockfile(GATEWAY_LOCK, GATEWAY_SHA256)
 moss_requirements = verified_lockfile(MOSS_LOCK, MOSS_SHA256)
 voxcpm_requirements = verified_lockfile(VOXCPM2_LOCK, VOXCPM2_SHA256)
 
 
-# The module is imported once more inside each Modal container. Include both
+# The module is imported once more inside each Modal container. Include all
 # audited manifests at their expected absolute paths before attaching source
 # mounts, so import-time SHA-256 verification also works in remote containers.
 def attach_audited_runtime_lockfiles(image: modal.Image) -> modal.Image:
     return (
-        image.add_local_file(MOSS_LOCK, "/root/" + MOSS_LOCK, copy=True)
+        image.add_local_file(GATEWAY_LOCK, "/root/" + GATEWAY_LOCK, copy=True)
+        .add_local_file(MOSS_LOCK, "/root/" + MOSS_LOCK, copy=True)
         .add_local_file(VOXCPM2_LOCK, "/root/" + VOXCPM2_LOCK, copy=True)
     )
 
@@ -194,10 +214,9 @@ voxcpm2_worker_image = voxcpm_base_image.env({
 })
 gateway_and_dispatcher_image = (
     modal.Image.debian_slim(python_version="3.12")
-    .pip_install(
-        "fastapi>=0.115,<1", "pydantic>=2.10,<3", "httpx>=0.27,<1",
-        "sqlalchemy>=2.0,<3", "psycopg[binary]>=3.2,<4", "redis>=5,<8",
-        "cryptography>=43,<47",
+    .uv_pip_install(
+        requirements=[gateway_requirements], uv_version=AUDITED_UV_VERSION,
+        extra_options="--require-hashes --only-binary :all:",
     )
 )
 # CPU admission is deployment intent; worker setup verifies actual checkpoints.
@@ -266,37 +285,37 @@ if moss_build_audited_image:
         moss_worker_base_image
         .add_local_file(
             "scripts/sglang_moss_sampling_compat.py",
-            "/opt/text-to-speech/sglang_moss_sampling_compat.py", copy=True,
+            f"{TTS_RUNTIME_ROOT}/sglang_moss_sampling_compat.py", copy=True,
         )
-        .run_commands("python /opt/text-to-speech/sglang_moss_sampling_compat.py")
+        .run_commands(f"python {TTS_RUNTIME_ROOT}/sglang_moss_sampling_compat.py")
         .add_local_file(
             "scripts/sglang_moss_languages_compat.py",
-            "/opt/text-to-speech/sglang_moss_languages_compat.py", copy=True,
+            f"{TTS_RUNTIME_ROOT}/sglang_moss_languages_compat.py", copy=True,
         )
-        .run_commands("python /opt/text-to-speech/sglang_moss_languages_compat.py")
+        .run_commands(f"python {TTS_RUNTIME_ROOT}/sglang_moss_languages_compat.py")
         .add_local_file(
             "scripts/moss_cuda_toolchain_preflight.py",
-            "/opt/text-to-speech/moss_cuda_toolchain_preflight.py", copy=True,
+            f"{TTS_RUNTIME_ROOT}/moss_cuda_toolchain_preflight.py", copy=True,
         )
-        .run_commands("python /opt/text-to-speech/moss_cuda_toolchain_preflight.py")
+        .run_commands(f"python {TTS_RUNTIME_ROOT}/moss_cuda_toolchain_preflight.py")
         .add_local_file(
             "scripts/moss_cuda_linker_preflight.py",
-            "/opt/text-to-speech/moss_cuda_linker_preflight.py", copy=True,
+            f"{TTS_RUNTIME_ROOT}/moss_cuda_linker_preflight.py", copy=True,
         )
-        .run_commands("python /opt/text-to-speech/moss_cuda_linker_preflight.py")
+        .run_commands(f"python {TTS_RUNTIME_ROOT}/moss_cuda_linker_preflight.py")
     )
 
 sglang_omni_worker_image = (
     attach_audited_runtime_lockfiles(moss_worker_base_image)
     .add_local_file(
-        "configs/moss_tts.yaml", "/opt/text-to-speech/configs/moss_tts.yaml"
+        "configs/moss_tts.yaml", MOSS_CONFIGURATION_PATH
     )
     .add_local_python_source("tts_inference", "modal_checkpoint_app")
 )
 higgs_tts_3_worker_image = (
     attach_audited_runtime_lockfiles(sglang_omni_worker_base_image)
     .add_local_file(
-        "configs/moss_tts.yaml", "/opt/text-to-speech/configs/moss_tts.yaml"
+        "configs/moss_tts.yaml", MOSS_CONFIGURATION_PATH
     )
     .add_local_python_source("tts_inference", "modal_checkpoint_app")
 )
@@ -333,12 +352,12 @@ class _SGLangSpeechServer:
                 if self.server.poll() is not None:
                     raise RuntimeError("SGLang-Omni exited during startup. See Modal container logs")
                 try:
-                    response = httpx.get("http://127.0.0.1:8000/health", timeout=3)
+                    response = httpx.get(f"{SGLANG_LOOPBACK_URL}/health", timeout=3)
                     if response.status_code == 200:
                         # Resolve the served id rather than assuming the Hub repository id.
                         self.served_model_id = "/weights"
                         try:
-                            listing = httpx.get("http://127.0.0.1:8000/v1/models", timeout=3)
+                            listing = httpx.get(f"{SGLANG_LOOPBACK_URL}/v1/models", timeout=3)
                             listing.raise_for_status()
                             self.served_model_id = listing.json()["data"][0]["id"]
                         except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError):
@@ -377,8 +396,13 @@ class _SGLangSpeechServer:
             payload = model_adapter(job, reference)
             payload["model"] = self.served_model_id
             with httpx.Client(timeout=600) as client:
-                response = client.post("http://127.0.0.1:8000/v1/audio/speech", json=payload)
-                response.raise_for_status()
+                response = client.post(f"{SGLANG_LOOPBACK_URL}/v1/audio/speech", json=payload)
+                if model_adapter is moss_tts_payload:
+                    from tts_inference.moss_runtime_diagnostics import raise_for_moss_speech_status
+
+                    raise_for_moss_speech_status(response, logger)
+                else:
+                    response.raise_for_status()
                 wav = response.content
         if not wav or len(wav) > 32_000_000:
             raise ValueError("Empty or oversized generated WAV (maximum 32 MB)")
@@ -391,7 +415,7 @@ class _SGLangSpeechServer:
         "/weights": moss_tts_model_weights_volume,
         "/codec": moss_audio_tokenizer_volume,
     }, max_containers=1,
-    min_containers=0, scaledown_window=180, timeout=900, startup_timeout=900,
+    min_containers=0, scaledown_window=GPU_IDLE_SECONDS, timeout=GPU_TIMEOUT_SECONDS, startup_timeout=GPU_TIMEOUT_SECONDS,
 )
 class MossTtsWorker(_SGLangSpeechServer):
     @modal.enter()
@@ -410,7 +434,7 @@ class MossTtsWorker(_SGLangSpeechServer):
             "/codec", repository_id=MOSS_AUDIO_TOKENIZER_REPOSITORY,
             expected_revision_sha=MOSS_AUDIO_TOKENIZER_REVISION,
         )
-        self.start(model_configuration_path="/opt/text-to-speech/configs/moss_tts.yaml")
+        self.start(model_configuration_path=MOSS_CONFIGURATION_PATH)
 
     @modal.exit()
     def teardown(self):
@@ -424,7 +448,7 @@ class MossTtsWorker(_SGLangSpeechServer):
 @app.cls(
     image=higgs_tts_3_worker_image, gpu=os.getenv("HIGGS_TTS_3_GPU_TYPE", "L40S"),
     volumes={"/weights": higgs_tts_3_model_weights_volume}, max_containers=1,
-    min_containers=0, scaledown_window=180, timeout=900, startup_timeout=900,
+    min_containers=0, scaledown_window=GPU_IDLE_SECONDS, timeout=GPU_TIMEOUT_SECONDS, startup_timeout=GPU_TIMEOUT_SECONDS,
 )
 class HiggsTts3Worker(_SGLangSpeechServer):
     @modal.enter()
@@ -453,7 +477,7 @@ class HiggsTts3Worker(_SGLangSpeechServer):
 @app.cls(
     image=voxcpm2_worker_image, gpu=os.getenv("VOXCPM2_GPU_TYPE", "L40S"),
     volumes={"/weights": voxcpm2_model_weights_volume}, max_containers=1,
-    min_containers=0, scaledown_window=180, timeout=900, startup_timeout=900,
+    min_containers=0, scaledown_window=GPU_IDLE_SECONDS, timeout=GPU_TIMEOUT_SECONDS, startup_timeout=GPU_TIMEOUT_SECONDS,
 )
 class VoxCPM2Worker:
     @modal.enter()
@@ -504,11 +528,17 @@ class VoxCPM2Worker:
 JOB_DATABASE_SECRET = modal.Secret.from_name("text-to-speech-job-database")
 API_AUTHENTICATION_SECRET = modal.Secret.from_name("text-to-speech-api-authentication")
 RATE_LIMITING_SECRET = modal.Secret.from_name("text-to-speech-rate-limiting")
+# The same setting is injected only into CPU admission/dispatch. A CPU-only
+# deployment has no prepared GPU runtime and needs no model-control Secret.
+MODEL_CONTROL_SECRETS = (
+    [modal.Secret.from_name("text-to-speech-model-control", required_keys=["TEXT_TO_SPEECH_ENABLED_MODELS"])]
+    if operator_enabled_models else []
+)
 
 
 def enabled_model_ids_from_runtime_image() -> set[str]:
-    """Only models with deployment-pinned runtimes can be admitted on CPU."""
-    return {
+    """Runtime admission can only narrow the deployment-pinned model set."""
+    deployed = {
         model_id
         for model_id, environment_name in (
             ("moss-tts-v1.5", "TEXT_TO_SPEECH_MOSS_TTS_ENABLED"),
@@ -517,6 +547,17 @@ def enabled_model_ids_from_runtime_image() -> set[str]:
         )
         if os.getenv(environment_name) == "1"
     }
+    # The private graph marker is populated by the image, never by the operator.
+    if "_TTS_DEPLOYED_MODELS" not in os.environ:
+        return deployed
+    selection = os.getenv("TEXT_TO_SPEECH_ENABLED_MODELS")
+    if selection is None:
+        return set()
+    try:
+        return deployed.intersection(operator_enabled_models, parse_enabled_models(selection))
+    except ValueError:
+        logger.warning("tts_invalid_runtime_model_selection")
+        return set()
 
 
 def create_job_store():
@@ -553,7 +594,7 @@ async def maintain_job_heartbeat(job_store, job_id: str, stop_event: asyncio.Eve
 
 
 @app.function(
-    image=gateway_and_dispatcher_image, secrets=[JOB_DATABASE_SECRET], cpu=1, memory=1024,
+    image=gateway_and_dispatcher_image, secrets=[JOB_DATABASE_SECRET, *MODEL_CONTROL_SECRETS], cpu=1, memory=1024,
     max_containers=6, min_containers=0, timeout=1800,
 )
 async def dispatch_text_to_speech_job(job_id: str):
@@ -616,8 +657,9 @@ async def dispatch_text_to_speech_job(job_id: str):
 
 
 @app.function(
-    image=gateway_and_dispatcher_image, secrets=[JOB_DATABASE_SECRET], cpu=1, memory=512,
-    schedule=modal.Period(minutes=1), min_containers=0, timeout=120,
+    image=gateway_and_dispatcher_image, secrets=[JOB_DATABASE_SECRET, *MODEL_CONTROL_SECRETS], cpu=1, memory=512,
+    schedule=modal.Period(minutes=1) if queue_recovery_schedule_mode == "minute" else None,
+    min_containers=0, timeout=120,
 )
 async def resume_queued_text_to_speech_jobs():
     """CPU-only backstop for accepted jobs whose initial wake acknowledgement was lost."""
@@ -663,7 +705,7 @@ def text_to_speech_operations_safety_monitor():
 
 @app.function(
     image=gateway_and_dispatcher_image, cpu=1, memory=1024, max_containers=2,
-    min_containers=0, secrets=[API_AUTHENTICATION_SECRET, JOB_DATABASE_SECRET, RATE_LIMITING_SECRET],
+    min_containers=0, secrets=[API_AUTHENTICATION_SECRET, JOB_DATABASE_SECRET, RATE_LIMITING_SECRET, *MODEL_CONTROL_SECRETS],
 )
 @modal.asgi_app()
 def text_to_speech_api():
