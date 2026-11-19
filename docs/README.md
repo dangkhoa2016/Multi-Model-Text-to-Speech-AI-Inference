@@ -9,6 +9,8 @@ The guides are available in English and Vietnamese for self-hosted TTS inference
 | [Project README](../README.md) | Overview and first audio |
 | [Deployment](DEPLOYMENT.md) | Configure your own Modal gateway |
 | [API demo notebook](../notebooks/tts_api_demo.ipynb) | Discover models and listen to authorized synthesis |
+| [Notebook guide](NOTEBOOK.md) | Run, configure and recover notebook experiments |
+| [Practical examples](EXAMPLES.md) | Try three guided TTS workflows |
 
 | Developer guide | Purpose |
 | --- | --- |

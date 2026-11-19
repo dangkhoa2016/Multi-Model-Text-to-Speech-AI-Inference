@@ -9,6 +9,8 @@ Các hướng dẫn về suy luận TTS tự triển khai có phiên bản tiế
 | [README dự án](../README.vi.md) | Tổng quan và tạo âm thanh đầu tiên |
 | [Triển khai](DEPLOYMENT.vi.md) | Cấu hình gateway Modal của bạn |
 | [Notebook API](../notebooks/tts_api_demo.ipynb) | Khám phá model và nghe kết quả tổng hợp được phép |
+| [Hướng dẫn notebook](NOTEBOOK.vi.md) | Chạy, cấu hình và khôi phục thử nghiệm notebook |
+| [Ví dụ thực hành](EXAMPLES.vi.md) | Thử ba quy trình TTS có hướng dẫn |
 
 | Hướng dẫn phát triển | Mục đích |
 | --- | --- |
