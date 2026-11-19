@@ -1,7 +1,6 @@
 """Dashboard model admission never expands the deployment runtime set."""
 
 import pytest
-
 from test_modal_deployment_contract import load_mocked_modal_deployment
 
 
