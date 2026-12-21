@@ -11,6 +11,16 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CHECKSUM_FILE = PROJECT_ROOT / "SHA256SUMS.txt"
 
+# Dependency bots rewrite these files on every upgrade PR. They are reviewed as
+# configuration changes, so they must not invalidate the source checksum manifest;
+# otherwise every merged upgrade PR needs a separate checksum-refresh commit.
+EXCLUDED_PATHS = frozenset({"SHA256SUMS.txt", "pyproject.toml"})
+EXCLUDED_PREFIXES = (".github/workflows/",)
+
+
+def is_checksum_exempt(relative_path: str) -> bool:
+    return relative_path in EXCLUDED_PATHS or relative_path.startswith(EXCLUDED_PREFIXES)
+
 
 def list_source_paths(*, include_untracked: bool) -> list[str]:
     command = ["git", "-C", str(PROJECT_ROOT), "ls-files", "-z"]
@@ -18,7 +28,7 @@ def list_source_paths(*, include_untracked: bool) -> list[str]:
         command.extend(["--cached", "--others", "--exclude-standard"])
     output = subprocess.check_output(command)
     paths = {os.fsdecode(path) for path in output.split(b"\0") if path}
-    paths.discard("SHA256SUMS.txt")
+    paths = {relative_path for relative_path in paths if not is_checksum_exempt(relative_path)}
     for relative_path in paths:
         source_path = PROJECT_ROOT / relative_path
         if (
